@@ -18,7 +18,7 @@ export function getTodayDate() {
 
 export function getTomorrowDate(date: Date, shift: number = 1) {
   const tomorrow = new Date(date);
-  tomorrow.setDate(tomorrow.getDate() + shift);
+  tomorrow.setUTCDate(tomorrow.getUTCDate() + shift);
   return tomorrow;
 }
 

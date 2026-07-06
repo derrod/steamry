@@ -23,17 +23,17 @@
   const months = $derived(
     data.dailies.reduce(
       (prev: Record<string, (NewDaily | null)[]>, curr: NewDaily) => {
-        const year = curr.date.getFullYear();
-        const month = curr.date.getMonth();
+        const year = curr.date.getUTCFullYear();
+        const month = curr.date.getUTCMonth();
         const key = `${year}-${month}`;
 
         if (!prev[key]) {
           prev[key] = [];
-          for (let i = 0; i < curr.date.getDay(); i++) {
+          for (let i = 0; i < curr.date.getUTCDay(); i++) {
             prev[key].push(null);
           }
         } else {
-          const gap = curr.date.getDate() - prev[key].at(-1)!.date.getDate() - 1;
+          const gap = curr.date.getUTCDate() - prev[key].at(-1)!.date.getUTCDate() - 1;
           for (let i = 0; i < gap; i++) {
             prev[key].push(null);
           }
@@ -85,7 +85,7 @@
                   >
                     <div class="flex flex-col items-center justify-between lg:flex-row">
                       <div class="text-primary-foreground/100 group-hover:text-white">
-                        {daily.date.getDate()}
+                        {daily.date.getUTCDate()}
                       </div>
                       {#if saveData[saveDataKey]}
                         <div
