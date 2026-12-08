@@ -29,7 +29,10 @@ export default async function fetchApps(onlyIfEmpty: boolean = false) {
       detailsUrl.searchParams.set('last_appid', lastAppid.toString());
       detailsUrl.searchParams.set('max_results', FETCH_CHUNK_SIZE.toString());
       detailsUrl.searchParams.set('include_games', true.toString());
-      detailsUrl.searchParams.set('include_software', true.toString());
+      detailsUrl.searchParams.set('include_dlc', false.toString());
+      detailsUrl.searchParams.set('include_software', false.toString());
+      detailsUrl.searchParams.set('include_videos', false.toString());
+      detailsUrl.searchParams.set('include_hardware', false.toString());
 
       const response = await fetch(detailsUrl);
       if (!response.ok) {
