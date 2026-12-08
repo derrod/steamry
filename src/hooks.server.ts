@@ -12,6 +12,9 @@ export const handle: Handle = async ({ event, resolve }) => {
       if (event.platform?.env?.KV) {
         initKv(event.platform.env.KV);
       }
+      if (event.platform?.env?.STEAM_API_KEY) {
+        process.env.STEAM_API_KEY = event.platform.env.STEAM_API_KEY;
+      }
     }
   } catch {
     // Ignore error when accessing platform bindings in a prerenderable route

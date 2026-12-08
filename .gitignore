@@ -8,6 +8,7 @@ node_modules
 /.svelte-kit
 /build
 local.db
+local_steam_*.json
 
 # OS
 .DS_Store

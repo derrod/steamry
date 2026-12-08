@@ -1,247 +1,604 @@
 import { ContentDescriptor, MIN_REVIEWS } from '$lib';
 import * as schema from '../db/schema';
+import { getSteamStoreMetadata, saveSteamStoreMetadata, type SteamStoreMetadata } from '../kv';
 
-const APP_DETAILS_URL = 'https://store.steampowered.com/api/appdetails';
-const APP_REVIEWS_URL = 'https://store.steampowered.com/appreviews';
-const STEAMSPY_API_URL = 'https://steamspy.com/api.php';
-const WAIT_TIME_SECONDS = 60;
-const RETRY_ATTEMPTS = 15;
+const GET_ITEMS_URL = 'https://api.steampowered.com/IStoreBrowseService/GetItems/v1/';
+const GET_TAG_LIST_URL = 'https://api.steampowered.com/IStoreService/GetTagList/v1/';
+const GET_CATEGORIES_URL =
+  'https://api.steampowered.com/IStoreBrowseService/GetStoreCategories/v1/';
+const GET_APP_REVIEWS_URL = 'https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/';
+const ASSET_BASE_URL = 'https://shared.fastly.steamstatic.com/store_item_assets/';
+const VIDEO_BASE_URL = 'https://video.fastly.steamstatic.com/store_trailers/';
 
-export default async function fetchGameInfo(appid: string): Promise<schema.NewGameInfoOnly | null> {
-  console.log(`\nhttps://store.steampowered.com/app/${appid}`);
+const GET_ITEMS_BATCH_SIZE = 50;
 
-  const detailsUrl = new URL(APP_DETAILS_URL);
-  detailsUrl.searchParams.set('appids', appid);
-  detailsUrl.searchParams.set('cc', 'us');
+const STEAM_GENRE_TAG_IDS = new Set([
+  9, // Strategy
+  19, // Action
+  21, // Adventure
+  113, // Free to Play
+  122, // RPG
+  128, // Massively Multiplayer
+  492, // Indie
+  493, // Early Access
+  597, // Casual
+  599, // Simulation
+  699, // Racing
+  701, // Sports
+]);
 
-  let detailsResponse: Response | null = null;
-  let detailsAttempts = 0;
-  while (detailsResponse === null) {
-    detailsAttempts++;
-    const response = await fetch(detailsUrl);
-    if (response.ok) {
-      detailsResponse = response;
-    } else {
-      console.error(`App ${appid} details ${response.status} ${response.statusText}`);
-      if (response.status === 429 && detailsAttempts <= RETRY_ATTEMPTS) {
-        console.log(`Waiting ${WAIT_TIME_SECONDS}s due to rate limit...`);
-        await new Promise((resolve) => setTimeout(resolve, WAIT_TIME_SECONDS * 1000));
-      } else {
-        return null;
-      }
+const BANNED_TOP_TAGS = new Set(['hentai', 'sexual content']);
+const BANNED_TOP_TAG_IDS = new Set([
+  9130, // Hentai
+  12095, // Sexual Content
+]);
+
+const REQUEST_HEADERS: Record<string, string> = {
+  Accept: 'application/json',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+};
+
+export type RejectionReason =
+  | 'empty_or_delisted'
+  | 'not_a_game'
+  | 'nsfw'
+  | 'unreleased'
+  | 'low_reviews';
+
+export type FetchGameOutcome =
+  | { status: 'ok'; game: schema.NewGameInfoOnly }
+  | { status: 'rejected'; reason: RejectionReason; permanent: boolean };
+
+export class SteamApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'SteamApiError';
+    this.status = status;
+  }
+}
+
+let cachedMetadata: SteamStoreMetadata | null = null;
+
+async function loadStoreMetadata(): Promise<SteamStoreMetadata> {
+  if (cachedMetadata) {
+    return cachedMetadata;
+  }
+
+  const stored = await getSteamStoreMetadata();
+  if (stored && Object.keys(stored.tags).length > 0 && Object.keys(stored.categories).length > 0) {
+    cachedMetadata = stored;
+    return stored;
+  }
+
+  const apiKey = process.env.STEAM_API_KEY;
+  if (!apiKey) {
+    throw new Error('STEAM_API_KEY environment variable is not set');
+  }
+
+  const tagUrl = new URL(GET_TAG_LIST_URL);
+  tagUrl.searchParams.set('key', apiKey);
+  tagUrl.searchParams.set('language', 'english');
+
+  const catUrl = new URL(GET_CATEGORIES_URL);
+  catUrl.searchParams.set('key', apiKey);
+  catUrl.searchParams.set('language', 'english');
+
+  const [tagsResponse, categoriesResponse] = await Promise.all([
+    fetch(tagUrl, { headers: REQUEST_HEADERS }),
+    fetch(catUrl, { headers: REQUEST_HEADERS }),
+  ]);
+
+  if (!tagsResponse.ok) {
+    throw new SteamApiError(
+      `GetTagList failed: ${tagsResponse.status} ${tagsResponse.statusText}`,
+      tagsResponse.status,
+    );
+  }
+  if (!categoriesResponse.ok) {
+    throw new SteamApiError(
+      `GetStoreCategories failed: ${categoriesResponse.status} ${categoriesResponse.statusText}`,
+      categoriesResponse.status,
+    );
+  }
+
+  const tagsJson = (await tagsResponse.json()) as TagListResponse;
+  const categoriesJson = (await categoriesResponse.json()) as StoreCategoriesResponse;
+
+  const tags: Record<string, string> = {};
+  for (const tag of tagsJson.response?.tags ?? []) {
+    tags[String(tag.tagid)] = tag.name;
+  }
+
+  const categories: Record<string, string> = {};
+  for (const cat of categoriesJson.response?.categories ?? []) {
+    categories[String(cat.categoryid)] = cat.display_name;
+  }
+
+  const metadata: SteamStoreMetadata = {
+    tags,
+    categories,
+    updatedAt: Date.now(),
+  };
+
+  cachedMetadata = metadata;
+  await saveSteamStoreMetadata(metadata);
+  return metadata;
+}
+
+export async function fetchGamesInfo(
+  appids: number[],
+  options: { maxGames?: number } = {},
+): Promise<Map<number, FetchGameOutcome>> {
+  const results = new Map<number, FetchGameOutcome>();
+  const uniqueAppids = Array.from(new Set(appids.filter((id) => Number.isInteger(id) && id > 0)));
+  if (uniqueAppids.length === 0) {
+    return results;
+  }
+
+  const apiKey = process.env.STEAM_API_KEY;
+  if (!apiKey) {
+    throw new Error('STEAM_API_KEY environment variable is not set');
+  }
+
+  const metadata = await loadStoreMetadata();
+  let okCount = 0;
+
+  for (let offset = 0; offset < uniqueAppids.length; offset += GET_ITEMS_BATCH_SIZE) {
+    if (options.maxGames !== undefined && okCount >= options.maxGames) {
+      break;
     }
-  }
 
-  const detailsResult = (await detailsResponse.json()) as AppDetailsResponse;
-  if (!detailsResult[appid] || !detailsResult[appid].success || !detailsResult[appid].data) {
-    console.error(`App ${appid} details fetch failed`);
-    return null;
-  }
+    const chunk = uniqueAppids.slice(offset, offset + GET_ITEMS_BATCH_SIZE);
+    const inputJson = JSON.stringify({
+      ids: chunk.map((appid) => ({ appid })),
+      context: {
+        language: 'english',
+        country_code: 'US',
+      },
+      data_request: {
+        include_assets: true,
+        include_release: true,
+        include_platforms: false,
+        include_all_purchase_options: true,
+        include_screenshots: true,
+        include_trailers: true,
+        include_ratings: true,
+        include_tag_count: 20,
+        include_reviews: true,
+        include_basic_info: true,
+      },
+    });
 
-  const appDetails = detailsResult[appid].data;
-  if (appDetails.type !== 'game') {
-    console.error(`App ${appid} is not a game`);
-    return null;
-  }
+    const itemsUrl = new URL(GET_ITEMS_URL);
+    itemsUrl.searchParams.set('key', apiKey);
+    itemsUrl.searchParams.set('input_json', inputJson);
 
-  if (
-    appDetails.content_descriptors &&
-    appDetails.content_descriptors.ids &&
-    appDetails.content_descriptors.ids.includes(ContentDescriptor.FrequentNudityOrSexualContent)
-  ) {
-    console.error(`App ${appid} has FrequentNudityOrSexualContent`);
-    return null;
-  }
-
-  if (!appDetails.release_date || appDetails.release_date.coming_soon) {
-    console.error(`App ${appid} is not released`);
-    return null;
-  }
-
-  const reviewsUrl = new URL(`${APP_REVIEWS_URL}/${appid}`);
-  reviewsUrl.searchParams.set('json', '1');
-  reviewsUrl.searchParams.set('language', 'all');
-  reviewsUrl.searchParams.set('purchase_type', 'all');
-  reviewsUrl.searchParams.set('num_per_page', '0');
-
-  let reviewsResponse: Response | null = null;
-  let reviewsAttempts = 0;
-  while (reviewsResponse === null) {
-    reviewsAttempts++;
-    const response = await fetch(reviewsUrl);
-    if (response.ok) {
-      reviewsResponse = response;
-    } else {
-      console.error(`App ${appid} reviews ${response.status} ${response.statusText}`);
-      if (response.status === 429 && reviewsAttempts <= RETRY_ATTEMPTS) {
-        console.log(`Waiting ${WAIT_TIME_SECONDS}s due to rate limit...`);
-        await new Promise((resolve) => setTimeout(resolve, WAIT_TIME_SECONDS * 1000));
-      } else {
-        return null;
-      }
-    }
-  }
-
-  const reviewsResult = (await reviewsResponse.json()) as AppReviewsResponse;
-  if (reviewsResult.success !== 1 || !reviewsResult.query_summary) {
-    console.error(`App ${appid} reviews fetch failed`);
-    return null;
-  }
-
-  const reviewsSummary = reviewsResult.query_summary;
-  if (reviewsSummary.total_negative + reviewsSummary.total_positive < MIN_REVIEWS) {
-    console.error(`App ${appid} has less than ${MIN_REVIEWS} reviews`);
-    return null;
-  }
-
-  let tags: string[] | null = null;
-  let top5Tags: string[] = [];
-
-  const tagsUrl = new URL(STEAMSPY_API_URL);
-  tagsUrl.searchParams.set('request', 'appdetails');
-  tagsUrl.searchParams.set('appid', appid);
-
-  const tagsResponse = await fetch(tagsUrl);
-  if (tagsResponse.ok) {
-    try {
-      const tagsResult = (await tagsResponse.json()) as SteamSpyResponse;
-      const sortedTagsWithCounts = Object.entries(tagsResult.tags || {}).sort(
-        (a, b) => b[1] - a[1],
+    const itemsResponse = await fetch(itemsUrl, { headers: REQUEST_HEADERS });
+    if (!itemsResponse.ok) {
+      throw new SteamApiError(
+        `GetItems failed: ${itemsResponse.status} ${itemsResponse.statusText}`,
+        itemsResponse.status,
       );
-      top5Tags = sortedTagsWithCounts.slice(0, 5).map(([tag]) => tag);
-      tags = sortedTagsWithCounts.map(([tag]) => tag);
-    } catch (err) {
-      console.error(err);
     }
-  } else {
-    console.error(`App ${appid} tags ${tagsResponse.status} ${tagsResponse.statusText}`);
+
+    const itemsData = (await itemsResponse.json()) as GetItemsResponse;
+    const itemsByAppid = new Map<number, StoreItem>();
+    for (const item of itemsData.response?.store_items ?? []) {
+      const id = item.appid || item.id;
+      if (id) {
+        itemsByAppid.set(id, item);
+      }
+    }
+
+    const reviewCandidates: { appid: number; item: StoreItem; parsed: PreParsedItem }[] = [];
+
+    for (const appid of chunk) {
+      const item = itemsByAppid.get(appid);
+      if (!item || item.success !== 1 || !item.visible || !item.appid || !item.name) {
+        console.error(`App ${appid} details empty or unavailable`);
+        results.set(appid, {
+          status: 'rejected',
+          reason: 'empty_or_delisted',
+          permanent: false,
+        });
+        continue;
+      }
+
+      if (item.type !== 0) {
+        console.error(`App ${appid} is not a game (type=${item.type})`);
+        results.set(appid, {
+          status: 'rejected',
+          reason: 'not_a_game',
+          permanent: true,
+        });
+        continue;
+      }
+
+      const contentDescriptors = (item.content_descriptorids ?? []) as ContentDescriptor[];
+      if (
+        contentDescriptors.includes(ContentDescriptor.FrequentNudityOrSexualContent) ||
+        contentDescriptors.includes(ContentDescriptor.AdultOnlySexualContent)
+      ) {
+        console.error(`App ${appid} has disallowed adult content descriptor`);
+        results.set(appid, {
+          status: 'rejected',
+          reason: 'nsfw',
+          permanent: true,
+        });
+        continue;
+      }
+
+      const nowUnix = Math.floor(Date.now() / 1000);
+      if (
+        !item.release ||
+        item.release.is_coming_soon ||
+        !item.release.steam_release_date ||
+        item.release.steam_release_date > nowUnix
+      ) {
+        console.error(`App ${appid} is not released`);
+        results.set(appid, {
+          status: 'rejected',
+          reason: 'unreleased',
+          permanent: false,
+        });
+        continue;
+      }
+
+      const sortedTagEntries = item.tags
+        ? [...item.tags].sort((a, b) => b.weight - a.weight).map((t) => t.tagid)
+        : (item.tagids ?? []);
+
+      const top5TagIds = sortedTagEntries.slice(0, 5);
+      const resolvedTags = sortedTagEntries
+        .map((tagid) => metadata.tags[String(tagid)])
+        .filter((name): name is string => Boolean(name));
+      const top5Tags = resolvedTags.slice(0, 5);
+
+      if (
+        top5TagIds.some((id) => BANNED_TOP_TAG_IDS.has(id)) ||
+        top5Tags.some((tag) => BANNED_TOP_TAGS.has(tag.toLowerCase()))
+      ) {
+        console.error(`App ${appid} has banned tag in top 5: ${JSON.stringify(top5Tags)}`);
+        results.set(appid, {
+          status: 'rejected',
+          reason: 'nsfw',
+          permanent: true,
+        });
+        continue;
+      }
+
+      if (item.reviews) {
+        const unfilteredCount = item.reviews.summary_unfiltered?.review_count;
+        const filteredCount = item.reviews.summary_filtered?.review_count ?? 0;
+        const definitelyBelowMin =
+          unfilteredCount !== undefined
+            ? unfilteredCount < MIN_REVIEWS
+            : item.reviews.counts_all_purchases
+              ? filteredCount < MIN_REVIEWS
+              : filteredCount < Math.floor(MIN_REVIEWS / 2);
+
+        if (definitelyBelowMin) {
+          const approxReviews = unfilteredCount ?? filteredCount;
+          console.error(`App ${appid} has less than ${MIN_REVIEWS} reviews (${approxReviews})`);
+          results.set(appid, {
+            status: 'rejected',
+            reason: 'low_reviews',
+            permanent: false,
+          });
+          continue;
+        }
+      }
+
+      const genres = Array.from(
+        new Set(
+          sortedTagEntries
+            .filter((tagid) => STEAM_GENRE_TAG_IDS.has(tagid))
+            .map((tagid) => metadata.tags[String(tagid)])
+            .filter((name): name is string => Boolean(name)),
+        ),
+      );
+
+      reviewCandidates.push({
+        appid,
+        item,
+        parsed: {
+          contentDescriptors,
+          tags: resolvedTags.length > 0 ? resolvedTags : null,
+          genres,
+        },
+      });
+    }
+
+    for (const candidate of reviewCandidates) {
+      if (options.maxGames !== undefined && okCount >= options.maxGames) {
+        break;
+      }
+
+      const { appid, item, parsed } = candidate;
+      console.log(`\nhttps://store.steampowered.com/app/${appid}`);
+
+      const reviewsSummary = await fetchReviewSummary(appid, apiKey);
+      if (!reviewsSummary) {
+        console.error(`App ${appid} reviews payload missing summary`);
+        continue;
+      }
+
+      if (reviewsSummary.total_negative + reviewsSummary.total_positive < MIN_REVIEWS) {
+        console.error(`App ${appid} has less than ${MIN_REVIEWS} reviews`);
+        results.set(appid, {
+          status: 'rejected',
+          reason: 'low_reviews',
+          permanent: false,
+        });
+        continue;
+      }
+
+      const game = buildGameInfo(item, reviewsSummary, parsed, metadata);
+      results.set(appid, { status: 'ok', game });
+      okCount += 1;
+    }
   }
 
-  const bannedTags = ['hentai', 'sexual content'];
-  if (
-    top5Tags.some((tag) => {
-      const lower = tag.toLowerCase();
-      return bannedTags.includes(lower);
-    })
-  ) {
-    console.error(`App ${appid} has banned tag in top 5: ${JSON.stringify(top5Tags)}`);
+  return results;
+}
+
+export default async function fetchGameInfo(
+  appid: string | number,
+): Promise<schema.NewGameInfoOnly | null> {
+  const numericId = typeof appid === 'number' ? appid : Number.parseInt(appid, 10);
+  if (!Number.isInteger(numericId) || numericId <= 0) {
     return null;
   }
+
+  try {
+    const outcomes = await fetchGamesInfo([numericId], { maxGames: 1 });
+    const outcome = outcomes.get(numericId);
+    return outcome?.status === 'ok' ? outcome.game : null;
+  } catch (err) {
+    console.error(`Failed to fetch game info for ${numericId}:`, err);
+    return null;
+  }
+}
+
+async function fetchReviewSummary(
+  appid: number,
+  apiKey: string,
+): Promise<AppReviewsQuerySummary | null> {
+  const reviewsUrl = new URL(GET_APP_REVIEWS_URL);
+  reviewsUrl.searchParams.set('key', apiKey);
+  reviewsUrl.searchParams.set(
+    'input_json',
+    JSON.stringify({
+      appid,
+      languages: ['all'],
+      purchase_type: 1, // All purchase types (Steam store + key activations)
+      num_per_page: 1,
+    }),
+  );
+
+  const response = await fetch(reviewsUrl, { headers: REQUEST_HEADERS });
+  if (!response.ok) {
+    throw new SteamApiError(
+      `App ${appid} reviews failed: ${response.status} ${response.statusText}`,
+      response.status,
+    );
+  }
+
+  const reviewsResult = (await response.json()) as AppReviewsResponse;
+  return reviewsResult.response?.query_summary ?? null;
+}
+
+function buildGameInfo(
+  item: StoreItem,
+  reviewsSummary: AppReviewsQuerySummary,
+  parsed: PreParsedItem,
+  metadata: SteamStoreMetadata,
+): schema.NewGameInfoOnly {
+  const appid = item.appid!;
+
+  const releaseDate = item.release?.steam_release_date
+    ? new Date(item.release.steam_release_date * 1000).toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone: 'UTC',
+      })
+    : '';
+
+  const headerImage =
+    item.assets?.asset_url_format && item.assets.header
+      ? `${ASSET_BASE_URL}${item.assets.asset_url_format.replace('${FILENAME}', item.assets.header)}`
+      : `${ASSET_BASE_URL}steam/apps/${appid}/header.jpg`;
+
+  const allCategoryIds = [
+    ...(item.categories?.supported_player_categoryids ?? []),
+    ...(item.categories?.feature_categoryids ?? []),
+    ...(item.categories?.controller_categoryids ?? []),
+  ].toSorted((a, b) => a - b);
+
+  const categories = Array.from(
+    new Set(
+      allCategoryIds
+        .map((id) => metadata.categories[String(id)])
+        .filter((name): name is string => Boolean(name)),
+    ),
+  );
+
+  const rawScreenshots = [
+    ...(item.screenshots?.all_ages_screenshots ?? []),
+    ...(item.screenshots?.mature_content_screenshots ?? []),
+  ].toSorted((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));
+
+  const screenshots = rawScreenshots.map((shot) => ({
+    thumbnail: `${ASSET_BASE_URL}${shot.filename.replace(/\.jpg(\?|$)/i, '.600x338.jpg$1')}`,
+    src: `${ASSET_BASE_URL}${shot.filename.replace(/\.jpg(\?|$)/i, '.1920x1080.jpg$1')}`,
+  }));
+
+  const rawTrailers = [
+    ...(item.trailers?.highlights ?? []),
+    ...(item.trailers?.other_trailers ?? []),
+  ];
+
+  const trailers: schema.NewGameInfoOnly['trailers'] = [];
+  for (const t of rawTrailers) {
+    const progressiveSources = t.trailer_max ?? t.trailer_480p;
+    if (!progressiveSources || progressiveSources.length === 0) {
+      continue;
+    }
+
+    const thumbPath = t.screenshot_medium || t.screenshot_full;
+    if (!thumbPath) {
+      continue;
+    }
+
+    const thumbnail = t.trailer_url_format
+      ? `${ASSET_BASE_URL}${t.trailer_url_format.replace('${FILENAME}', thumbPath)}`
+      : `${ASSET_BASE_URL}${thumbPath}`;
+
+    const trailer: schema.NewGameInfoOnly['trailers'][number] = { thumbnail };
+    for (const source of progressiveSources) {
+      if (source.type === 'video/webm' && !trailer.webm) {
+        trailer.webm = `${VIDEO_BASE_URL}${source.filename}`;
+      } else if (source.type === 'video/mp4' && !trailer.mp4) {
+        trailer.mp4 = `${VIDEO_BASE_URL}${source.filename}`;
+      }
+    }
+
+    if (trailer.webm || trailer.mp4) {
+      trailers.push(trailer);
+    }
+  }
+
+  const requiredAgeRaw = item.game_rating?.required_age;
+  const requiredAge =
+    typeof requiredAgeRaw === 'number'
+      ? requiredAgeRaw
+      : requiredAgeRaw && Number.isInteger(Number(requiredAgeRaw))
+        ? Number.parseInt(String(requiredAgeRaw), 10)
+        : 0;
 
   return {
-    appid: appDetails.steam_appid,
-    name: appDetails.name,
+    appid,
+    name: item.name!,
     reviewsPositive: reviewsSummary.total_positive,
     reviewsNegative: reviewsSummary.total_negative,
-    description: appDetails.short_description ?? '',
+    description: item.basic_info?.short_description ?? '',
     price:
-      appDetails.is_free || !appDetails.price_overview
+      item.is_free || !item.best_purchase_option
         ? null
-        : appDetails.price_overview.initial_formatted ||
-          appDetails.price_overview.final_formatted ||
+        : item.best_purchase_option.formatted_original_price ||
+          item.best_purchase_option.formatted_final_price ||
           null,
-    releaseDate: appDetails.release_date.date ?? '',
-    headerImage: appDetails.header_image,
-    developers: appDetails.developers ? appDetails.developers : [],
-    publishers: appDetails.publishers ? appDetails.publishers : [],
-    tags,
-    categories: appDetails.categories
-      ? appDetails.categories.toSorted((a, b) => a.id - b.id).map((value) => value.description)
-      : [],
-    genres: appDetails.genres
-      ? appDetails.genres.toSorted((a, b) => a.id - b.id).map((value) => value.description)
-      : [],
-    screenshots: appDetails.screenshots
-      ? appDetails.screenshots.map((value) => ({
-          thumbnail: value.path_thumbnail,
-          src: value.path_full,
-        }))
-      : [],
-    trailers: appDetails.movies
-      ? appDetails.movies
-          .filter((value) => value.webm || value.mp4)
-          .map((value) => {
-            const trailer: schema.NewGameInfoOnly['trailers'][number] = {
-              thumbnail: value.thumbnail,
-            };
-            if (value.webm) {
-              if (value.webm.max) {
-                trailer.webm = value.webm.max;
-              } else if (Object.keys(value.webm).length > 0) {
-                trailer.webm = value.webm[Object.keys(value.webm)[0] as string];
-              }
-            }
-            if (value.mp4) {
-              if (value.mp4.max) {
-                trailer.mp4 = value.mp4.max;
-              } else if (Object.keys(value.mp4).length > 0) {
-                trailer.mp4 = value.mp4[Object.keys(value.mp4)[0] as string];
-              }
-            }
-            return trailer;
-          })
-      : [],
-    contentDescriptors:
-      appDetails.content_descriptors && appDetails.content_descriptors.ids
-        ? appDetails.content_descriptors.ids
-        : [],
-    requiredAge:
-      typeof appDetails.required_age === 'number'
-        ? appDetails.required_age
-        : appDetails.required_age && Number.isInteger(Number(appDetails.required_age))
-          ? parseInt(appDetails.required_age)
-          : 0,
+    releaseDate,
+    headerImage,
+    developers: (item.basic_info?.developers ?? []).map((d) => d.name).filter(Boolean),
+    publishers: (item.basic_info?.publishers ?? []).map((p) => p.name).filter(Boolean),
+    tags: parsed.tags,
+    categories,
+    genres: parsed.genres,
+    screenshots,
+    trailers,
+    contentDescriptors: parsed.contentDescriptors,
+    requiredAge,
   };
 }
 
-type AppDetailsResponse = Record<string, { success: boolean; data?: AppDetails }>;
+type PreParsedItem = {
+  contentDescriptors: ContentDescriptor[];
+  tags: string[] | null;
+  genres: string[];
+};
 
-type AppDetails = {
-  type: 'game' | 'dlc' | 'demo' | 'advertising' | 'mod' | 'video';
-  name: string;
-  steam_appid: number;
-  required_age?: number | string;
+type TagListResponse = {
+  response?: {
+    tags?: { tagid: number; name: string }[];
+  };
+};
+
+type StoreCategoriesResponse = {
+  response?: {
+    categories?: { categoryid: number; display_name: string }[];
+  };
+};
+
+type GetItemsResponse = {
+  response?: {
+    store_items?: StoreItem[];
+  };
+};
+
+type StoreItem = {
+  id?: number;
+  appid?: number;
+  success?: number;
+  visible?: boolean;
+  name?: string;
+  type?: number;
   is_free?: boolean;
-  short_description?: string;
-  header_image: string;
-  developers?: string[];
-  publishers?: string[];
-  price_overview?: {
-    currency: string;
-    initial: number;
-    initial_formatted?: string;
-    final_formatted: string;
+  content_descriptorids?: number[];
+  tagids?: number[];
+  tags?: { tagid: number; weight: number }[];
+  categories?: {
+    supported_player_categoryids?: number[];
+    feature_categoryids?: number[];
+    controller_categoryids?: number[];
   };
-  categories?: { id: number; description: string }[];
-  genres?: { id: number; description: string }[];
-  screenshots?: { id: number; path_thumbnail: string; path_full: string }[];
-  movies?: {
-    id: number;
-    name: string;
-    thumbnail: string;
-    webm?: Record<string, string>;
-    mp4?: Record<string, string>;
-    highlight: boolean;
-  }[];
-  release_date?: {
-    coming_soon?: boolean;
-    date?: string;
+  reviews?: {
+    counts_all_purchases?: boolean;
+    summary_filtered?: { review_count?: number; percent_positive?: number };
+    summary_unfiltered?: { review_count?: number; percent_positive?: number };
   };
-  content_descriptors?: { ids?: ContentDescriptor[]; notes?: string | null };
+  basic_info?: {
+    short_description?: string;
+    developers?: { name: string }[];
+    publishers?: { name: string }[];
+  };
+  assets?: {
+    asset_url_format?: string;
+    header?: string;
+  };
+  release?: {
+    steam_release_date?: number;
+    is_coming_soon?: boolean;
+  };
+  game_rating?: {
+    required_age?: number | string;
+  };
+  best_purchase_option?: {
+    formatted_final_price?: string;
+    formatted_original_price?: string;
+  };
+  screenshots?: {
+    all_ages_screenshots?: { filename: string; ordinal?: number }[];
+    mature_content_screenshots?: { filename: string; ordinal?: number }[];
+  };
+  trailers?: {
+    highlights?: StoreTrailer[];
+    other_trailers?: StoreTrailer[];
+  };
+};
+
+type StoreTrailer = {
+  trailer_url_format?: string;
+  screenshot_medium?: string;
+  screenshot_full?: string;
+  trailer_max?: { filename: string; type: string }[];
+  trailer_480p?: { filename: string; type: string }[];
+};
+
+type AppReviewsQuerySummary = {
+  review_score_desc: string;
+  total_positive: number;
+  total_negative: number;
+  total_reviews: number;
 };
 
 type AppReviewsResponse = {
-  success: number;
-  query_summary?: {
-    review_score_desc: string;
-    total_positive: number;
-    total_negative: number;
-    total_reviews: number;
+  response?: {
+    query_summary?: AppReviewsQuerySummary;
   };
-};
-
-type SteamSpyResponse = {
-  appid: number;
-  name: string;
-  tags: Record<string, number>;
 };

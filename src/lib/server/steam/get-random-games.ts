@@ -2,9 +2,10 @@ import { MAX_ERROR_LENGTH } from '$lib';
 import * as schema from '../db/schema';
 import { saveEventLog } from '../event-logs';
 import { getSteamAppids } from '../kv';
-import fetchGameInfo from './fetch-game-info';
+import { fetchGamesInfo } from './fetch-game-info';
 
-const MAX_ATTEMPTS = 300;
+const BATCH_SIZE = 50;
+const MAX_BATCH_ATTEMPTS = 15;
 
 export default async function getRandomGames(
   amount: number,
@@ -16,27 +17,40 @@ export default async function getRandomGames(
     }
 
     const games: schema.NewGameInfoOnly[] = [];
-    let attempts = 0;
-    const usedAppids = new Set<number>();
+    let batchAttempts = 0;
+    const triedAppids = new Set<number>();
 
     while (games.length < amount) {
-      attempts += 1;
-      if (attempts > MAX_ATTEMPTS) {
-        throw new Error(`Exceeded ${MAX_ATTEMPTS} attempts`);
+      batchAttempts += 1;
+      if (batchAttempts > MAX_BATCH_ATTEMPTS) {
+        throw new Error(`Exceeded ${MAX_BATCH_ATTEMPTS} batch attempts`);
       }
 
-      const appid = appids[Math.floor(Math.random() * appids.length)];
-      if (usedAppids.has(appid)) {
-        continue;
+      const needed = amount - games.length;
+      const targetBatchSize = Math.min(BATCH_SIZE, Math.max(needed * 5, 25));
+      const candidates: number[] = [];
+
+      for (let i = 0; i < targetBatchSize * 3 && candidates.length < targetBatchSize; i++) {
+        const appid = appids[Math.floor(Math.random() * appids.length)];
+        if (!triedAppids.has(appid)) {
+          triedAppids.add(appid);
+          candidates.push(appid);
+        }
       }
 
-      const game = await fetchGameInfo(appid.toString());
-      if (!game) {
-        continue;
+      if (candidates.length === 0) {
+        throw new Error('Exhausted available Steam AppIDs');
       }
 
-      games.push(game);
-      usedAppids.add(appid);
+      const outcomes = await fetchGamesInfo(candidates, { maxGames: needed });
+      for (const outcome of outcomes.values()) {
+        if (outcome.status === 'ok') {
+          games.push(outcome.game);
+          if (games.length >= amount) {
+            break;
+          }
+        }
+      }
     }
 
     return games;

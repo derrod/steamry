@@ -4,7 +4,9 @@ import { db } from '../db';
 import * as schema from '../db/schema';
 import { saveEventLog } from '../event-logs';
 import { getSteamAppids } from '../kv';
-import fetchGameInfo from './fetch-game-info';
+import { fetchGamesInfo } from './fetch-game-info';
+
+const MAX_CANDIDATE_BATCH = 50;
 
 export default async function fillGameCache(): Promise<void> {
   try {
@@ -28,9 +30,9 @@ export default async function fillGameCache(): Promise<void> {
 
     const randomAppids: number[] = [];
     const usedAppids = new Set<number>();
-    const candidateFetchSize = amountNeeded * 3;
+    const candidateFetchSize = Math.min(MAX_CANDIDATE_BATCH, Math.max(amountNeeded * 5, 25));
 
-    for (let i = 0; i < candidateFetchSize; i++) {
+    for (let i = 0; i < candidateFetchSize * 2 && randomAppids.length < candidateFetchSize; i++) {
       const appid = appids[Math.floor(Math.random() * appids.length)];
       if (!usedAppids.has(appid)) {
         usedAppids.add(appid);
@@ -49,34 +51,22 @@ export default async function fillGameCache(): Promise<void> {
       .where(inArray(schema.gameCache.appid, randomAppids));
 
     const existingAppids = new Set(existingCacheEntries.map((entry) => entry.appid));
-
     const candidates = randomAppids.filter((appid) => !existingAppids.has(appid));
 
     console.log(`Found ${candidates.length} unique candidates not currently in cache.`);
+    if (candidates.length === 0) {
+      return;
+    }
 
+    const outcomes = await fetchGamesInfo(candidates, { maxGames: amountNeeded });
     const gamesToInsert: schema.NewGameCache[] = [];
-    let subrequestCount = 2; // countResult, existingCacheEntries query
 
-    for (const appid of candidates) {
-      if (gamesToInsert.length >= amountNeeded) {
-        break;
-      }
-      // If we are getting too close to the 50 subrequest limit (e.g. 45), stop processing.
-      // fetchGameInfo takes 3 subrequests (Store details, reviews, and tags), and inserting takes 1.
-      if (subrequestCount + 4 >= 50) {
-        console.warn(
-          `Approaching Cloudflare subrequest limit (${subrequestCount}). Stopping batch.`,
-        );
-        break;
-      }
-
-      console.log(`Fetching game info for appid: ${appid}`);
-      subrequestCount += 3; // fetchGameInfo calls 3 APIs
-      const game = await fetchGameInfo(appid.toString());
-      if (!game) {
+    for (const outcome of outcomes.values()) {
+      if (outcome.status !== 'ok') {
         continue;
       }
 
+      const { game } = outcome;
       gamesToInsert.push({
         appid: game.appid,
         name: game.name,

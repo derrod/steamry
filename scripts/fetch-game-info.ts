@@ -1,4 +1,7 @@
+import { initLocalDb } from '../src/lib/server/db';
 import fetchGameInfo from '../src/lib/server/steam/fetch-game-info';
+
+initLocalDb();
 
 if (!process.argv[2]) {
   console.error('appid missing');

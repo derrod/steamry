@@ -2,7 +2,7 @@ import { count, inArray } from 'drizzle-orm';
 import { db, initLocalDb } from '../src/lib/server/db';
 import * as schema from '../src/lib/server/db/schema';
 import { getSteamAppids } from '../src/lib/server/kv';
-import fetchGameInfo from '../src/lib/server/steam/fetch-game-info';
+import { fetchGamesInfo } from '../src/lib/server/steam/fetch-game-info';
 
 initLocalDb();
 
@@ -28,10 +28,10 @@ async function fillCacheLocally() {
       const needed = TARGET - currentCount;
       console.log(`Cache needs ${needed} more games.`);
 
-      // Generate random app IDs from the flat list
+      const candidateCount = Math.min(50, Math.max(needed * 5, 25));
       const randomAppids: number[] = [];
       const usedAppids = new Set<number>();
-      for (let i = 0; i < needed * 3; i++) {
+      for (let i = 0; i < candidateCount * 2 && randomAppids.length < candidateCount; i++) {
         const appid = appids[Math.floor(Math.random() * appids.length)];
         if (!usedAppids.has(appid)) {
           usedAppids.add(appid);
@@ -51,48 +51,42 @@ async function fillCacheLocally() {
       const existingAppids = new Set(existingCacheEntries.map((entry) => entry.appid));
       const candidates = randomAppids.filter((appid) => !existingAppids.has(appid));
 
-      console.log(`Processing ${candidates.length} candidate apps...`);
+      if (candidates.length === 0) {
+        continue;
+      }
 
+      console.log(`Processing ${candidates.length} candidate apps...`);
+      const outcomes = await fetchGamesInfo(candidates, { maxGames: needed });
       const gamesToInsert: schema.NewGameCache[] = [];
 
-      for (const appid of candidates) {
-        if (currentCount + gamesToInsert.length >= TARGET) {
-          break;
+      for (const outcome of outcomes.values()) {
+        if (outcome.status !== 'ok') {
+          continue;
         }
 
-        console.log(`Fetching game info for appid: ${appid}`);
-        try {
-          const game = await fetchGameInfo(appid.toString());
-          if (game) {
-            gamesToInsert.push({
-              appid: game.appid,
-              name: game.name,
-              reviewsPositive: game.reviewsPositive,
-              reviewsNegative: game.reviewsNegative,
-              description: game.description,
-              price: game.price,
-              releaseDate: game.releaseDate,
-              headerImage: game.headerImage,
-              developers: game.developers,
-              publishers: game.publishers,
-              tags: game.tags,
-              categories: game.categories,
-              genres: game.genres,
-              screenshots: game.screenshots,
-              trailers: game.trailers,
-              contentDescriptors: game.contentDescriptors,
-              requiredAge: game.requiredAge,
-              markedAsNsfw: game.markedAsNsfw,
-              isHandPicked: game.isHandPicked,
-            });
-            console.log(`Successfully fetched and queued: ${game.name}`);
-          }
-        } catch (e) {
-          console.error(`Failed to fetch info for appid ${appid}:`, e);
-        }
-
-        // Wait a tiny bit between calls to be nice to Steam API
-        await new Promise((resolve) => setTimeout(resolve, 200));
+        const { game } = outcome;
+        gamesToInsert.push({
+          appid: game.appid,
+          name: game.name,
+          reviewsPositive: game.reviewsPositive,
+          reviewsNegative: game.reviewsNegative,
+          description: game.description,
+          price: game.price,
+          releaseDate: game.releaseDate,
+          headerImage: game.headerImage,
+          developers: game.developers,
+          publishers: game.publishers,
+          tags: game.tags,
+          categories: game.categories,
+          genres: game.genres,
+          screenshots: game.screenshots,
+          trailers: game.trailers,
+          contentDescriptors: game.contentDescriptors,
+          requiredAge: game.requiredAge,
+          markedAsNsfw: game.markedAsNsfw,
+          isHandPicked: game.isHandPicked,
+        });
+        console.log(`Successfully fetched and queued: ${game.name}`);
       }
 
       if (gamesToInsert.length > 0) {
