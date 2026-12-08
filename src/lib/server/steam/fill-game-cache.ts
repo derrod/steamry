@@ -1,14 +1,18 @@
 import { count, inArray } from 'drizzle-orm';
 import { MAX_ERROR_LENGTH } from '$lib';
-import { db } from '../db';
+import { db, executeDbBatch } from '../db';
 import * as schema from '../db/schema';
 import { saveEventLog } from '../event-logs';
 import { getSteamAppids } from '../kv';
 import { fetchGamesInfo } from './fetch-game-info';
 import { filterActiveRejectedAppids, recordRejectedApps } from './rejected-apps';
 
-const MAX_CANDIDATE_BATCH = 50;
-const INITIAL_SAMPLE_SIZE = 70;
+const MAX_GAMES_PER_RUN = 25;
+const MAX_STEAM_REQUESTS_PER_RUN = 30;
+const MAX_CANDIDATE_BATCH = 100;
+const INITIAL_SAMPLE_SIZE = 140;
+const SELECT_CHUNK_SIZE = 80;
+const INSERT_CHUNK_SIZE = 4;
 
 export default async function fillGameCache(): Promise<void> {
   try {
@@ -20,7 +24,7 @@ export default async function fillGameCache(): Promise<void> {
       return;
     }
 
-    const amountNeeded = Math.min(10, 100 - currentCount);
+    const amountNeeded = Math.min(MAX_GAMES_PER_RUN, 100 - currentCount);
     console.log(
       `Game cache has ${currentCount} rows. Fetching up to ${amountNeeded} games to fill cache...`,
     );
@@ -47,12 +51,25 @@ export default async function fillGameCache(): Promise<void> {
       return;
     }
 
-    const existingCacheEntries = await db
-      .select({ appid: schema.gameCache.appid })
-      .from(schema.gameCache)
-      .where(inArray(schema.gameCache.appid, randomAppids));
+    const cacheCheckQueries = [];
+    for (let i = 0; i < randomAppids.length; i += SELECT_CHUNK_SIZE) {
+      const chunk = randomAppids.slice(i, i + SELECT_CHUNK_SIZE);
+      cacheCheckQueries.push(
+        db
+          .select({ appid: schema.gameCache.appid })
+          .from(schema.gameCache)
+          .where(inArray(schema.gameCache.appid, chunk)),
+      );
+    }
 
-    const existingAppids = new Set(existingCacheEntries.map((entry) => entry.appid));
+    const existingCacheChunks = await executeDbBatch(cacheCheckQueries);
+    const existingAppids = new Set<number>();
+    for (const rows of existingCacheChunks) {
+      for (const row of rows) {
+        existingAppids.add(row.appid);
+      }
+    }
+
     const uncachedAppids = randomAppids.filter((appid) => !existingAppids.has(appid));
     const unrejectedAppids = await filterActiveRejectedAppids(uncachedAppids);
     const candidates = unrejectedAppids.slice(0, MAX_CANDIDATE_BATCH);
@@ -64,7 +81,10 @@ export default async function fillGameCache(): Promise<void> {
       return;
     }
 
-    const outcomes = await fetchGamesInfo(candidates, { maxGames: amountNeeded });
+    const outcomes = await fetchGamesInfo(candidates, {
+      maxGames: amountNeeded,
+      maxRequests: MAX_STEAM_REQUESTS_PER_RUN,
+    });
     const rejectedRecorded = await recordRejectedApps(outcomes);
     const gamesToInsert: schema.NewGameCache[] = [];
 
@@ -99,11 +119,12 @@ export default async function fillGameCache(): Promise<void> {
 
     if (gamesToInsert.length > 0) {
       console.log(`Inserting ${gamesToInsert.length} games into cache...`);
-      const chunkSize = 4;
-      for (let i = 0; i < gamesToInsert.length; i += chunkSize) {
-        const chunk = gamesToInsert.slice(i, i + chunkSize);
-        await db.insert(schema.gameCache).values(chunk);
+      const insertQueries = [];
+      for (let i = 0; i < gamesToInsert.length; i += INSERT_CHUNK_SIZE) {
+        const chunk = gamesToInsert.slice(i, i + INSERT_CHUNK_SIZE);
+        insertQueries.push(db.insert(schema.gameCache).values(chunk));
       }
+      await executeDbBatch(insertQueries);
     }
 
     await saveEventLog('fill-game-cache-finished', {

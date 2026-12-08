@@ -54,3 +54,17 @@ export const db: Database = new Proxy({} as unknown as Database, {
     return Reflect.get(_db, prop, receiver);
   },
 });
+
+export async function executeDbBatch<T>(queries: PromiseLike<T>[]): Promise<T[]> {
+  if (queries.length === 0) {
+    return [];
+  }
+  if (_db && typeof _db.batch === 'function') {
+    return (await _db.batch(queries)) as T[];
+  }
+  const results: T[] = [];
+  for (const query of queries) {
+    results.push(await query);
+  }
+  return results;
+}

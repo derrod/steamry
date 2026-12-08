@@ -2,6 +2,7 @@ import { MAX_ERROR_LENGTH } from '$lib';
 import { saveEventLog } from '../event-logs';
 import { getSteamAppids, saveSteamAppids } from '../kv';
 import { pruneRejectedFromAppids } from './rejected-apps';
+import { steamFetch } from './steam-fetch';
 
 const APP_LIST_URL = 'https://api.steampowered.com/IStoreService/GetAppList/v1/';
 const FETCH_CHUNK_SIZE = 20_000;
@@ -35,7 +36,7 @@ export default async function fetchApps(onlyIfEmpty: boolean = false) {
       detailsUrl.searchParams.set('include_videos', false.toString());
       detailsUrl.searchParams.set('include_hardware', false.toString());
 
-      const response = await fetch(detailsUrl);
+      const response = await steamFetch(detailsUrl);
       if (!response.ok) {
         throw new Error(`${response.status} ${response.statusText}`);
       }

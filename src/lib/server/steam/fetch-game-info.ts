@@ -1,6 +1,7 @@
 import { ContentDescriptor, MIN_REVIEWS } from '$lib';
 import * as schema from '../db/schema';
 import { getSteamStoreMetadata, saveSteamStoreMetadata, type SteamStoreMetadata } from '../kv';
+import { steamFetch } from './steam-fetch';
 
 const GET_ITEMS_URL = 'https://api.steampowered.com/IStoreBrowseService/GetItems/v1/';
 const GET_TAG_LIST_URL = 'https://api.steampowered.com/IStoreService/GetTagList/v1/';
@@ -32,13 +33,6 @@ const BANNED_TOP_TAG_IDS = new Set([
   9130, // Hentai
   12095, // Sexual Content
 ]);
-
-const REQUEST_HEADERS: Record<string, string> = {
-  Accept: 'application/json',
-  'Accept-Language': 'en-US,en;q=0.9',
-  'User-Agent':
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-};
 
 const DAY_SECONDS = 60 * 60 * 24;
 const TTL_EMPTY_OR_DELISTED_SECONDS = 120 * DAY_SECONDS;
@@ -100,17 +94,15 @@ async function loadStoreMetadata(): Promise<SteamStoreMetadata> {
   catUrl.searchParams.set('key', apiKey);
   catUrl.searchParams.set('language', 'english');
 
-  const [tagsResponse, categoriesResponse] = await Promise.all([
-    fetch(tagUrl, { headers: REQUEST_HEADERS }),
-    fetch(catUrl, { headers: REQUEST_HEADERS }),
-  ]);
-
+  const tagsResponse = await steamFetch(tagUrl);
   if (!tagsResponse.ok) {
     throw new SteamApiError(
       `GetTagList failed: ${tagsResponse.status} ${tagsResponse.statusText}`,
       tagsResponse.status,
     );
   }
+
+  const categoriesResponse = await steamFetch(catUrl);
   if (!categoriesResponse.ok) {
     throw new SteamApiError(
       `GetStoreCategories failed: ${categoriesResponse.status} ${categoriesResponse.statusText}`,
@@ -144,7 +136,7 @@ async function loadStoreMetadata(): Promise<SteamStoreMetadata> {
 
 export async function fetchGamesInfo(
   appids: number[],
-  options: { maxGames?: number } = {},
+  options: { maxGames?: number; maxRequests?: number } = {},
 ): Promise<Map<number, FetchGameOutcome>> {
   const results = new Map<number, FetchGameOutcome>();
   const uniqueAppids = Array.from(new Set(appids.filter((id) => Number.isInteger(id) && id > 0)));
@@ -159,9 +151,13 @@ export async function fetchGamesInfo(
 
   const metadata = await loadStoreMetadata();
   let okCount = 0;
+  let requestCount = 0;
 
   for (let offset = 0; offset < uniqueAppids.length; offset += GET_ITEMS_BATCH_SIZE) {
     if (options.maxGames !== undefined && okCount >= options.maxGames) {
+      break;
+    }
+    if (options.maxRequests !== undefined && requestCount >= options.maxRequests) {
       break;
     }
 
@@ -190,7 +186,8 @@ export async function fetchGamesInfo(
     itemsUrl.searchParams.set('key', apiKey);
     itemsUrl.searchParams.set('input_json', inputJson);
 
-    const itemsResponse = await fetch(itemsUrl, { headers: REQUEST_HEADERS });
+    requestCount += 1;
+    const itemsResponse = await steamFetch(itemsUrl);
     if (!itemsResponse.ok) {
       throw new SteamApiError(
         `GetItems failed: ${itemsResponse.status} ${itemsResponse.statusText}`,
@@ -349,10 +346,14 @@ export async function fetchGamesInfo(
       if (options.maxGames !== undefined && okCount >= options.maxGames) {
         break;
       }
+      if (options.maxRequests !== undefined && requestCount >= options.maxRequests) {
+        break;
+      }
 
       const { appid, item, parsed } = candidate;
       console.log(`\nhttps://store.steampowered.com/app/${appid}`);
 
+      requestCount += 1;
       const reviewsSummary = await fetchReviewSummary(appid, apiKey);
       if (!reviewsSummary) {
         console.error(`App ${appid} reviews payload missing summary`);
@@ -419,7 +420,7 @@ async function fetchReviewSummary(
     }),
   );
 
-  const response = await fetch(reviewsUrl, { headers: REQUEST_HEADERS });
+  const response = await steamFetch(reviewsUrl);
   if (!response.ok) {
     throw new SteamApiError(
       `App ${appid} reviews failed: ${response.status} ${response.statusText}`,

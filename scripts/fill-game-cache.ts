@@ -1,5 +1,5 @@
 import { count, inArray } from 'drizzle-orm';
-import { db, initLocalDb } from '../src/lib/server/db';
+import { db, executeDbBatch, initLocalDb } from '../src/lib/server/db';
 import * as schema from '../src/lib/server/db/schema';
 import { getSteamAppids } from '../src/lib/server/kv';
 import { fetchGamesInfo } from '../src/lib/server/steam/fetch-game-info';
@@ -15,7 +15,7 @@ async function fillCacheLocally() {
     const countResult = await db.select({ count: count() }).from(schema.gameCache);
     let currentCount = countResult[0]?.count ?? 0;
 
-    const TARGET = 20;
+    const TARGET = 25;
     if (currentCount >= TARGET) {
       console.log(`Game cache already has ${currentCount} items. (Target: ${TARGET})`);
       return;
@@ -32,7 +32,7 @@ async function fillCacheLocally() {
       const needed = TARGET - currentCount;
       console.log(`Cache needs ${needed} more games.`);
 
-      const sampleCount = Math.min(70, appids.length);
+      const sampleCount = Math.min(140, appids.length);
       const randomAppids: number[] = [];
       const usedAppids = new Set<number>();
       for (let i = 0; i < sampleCount * 2 && randomAppids.length < sampleCount; i++) {
@@ -47,14 +47,27 @@ async function fillCacheLocally() {
         break;
       }
 
-      const existingCacheEntries = await db
-        .select({ appid: schema.gameCache.appid })
-        .from(schema.gameCache)
-        .where(inArray(schema.gameCache.appid, randomAppids));
+      const cacheCheckQueries = [];
+      for (let i = 0; i < randomAppids.length; i += 80) {
+        const chunk = randomAppids.slice(i, i + 80);
+        cacheCheckQueries.push(
+          db
+            .select({ appid: schema.gameCache.appid })
+            .from(schema.gameCache)
+            .where(inArray(schema.gameCache.appid, chunk)),
+        );
+      }
 
-      const existingAppids = new Set(existingCacheEntries.map((entry) => entry.appid));
+      const existingCacheChunks = await executeDbBatch(cacheCheckQueries);
+      const existingAppids = new Set<number>();
+      for (const rows of existingCacheChunks) {
+        for (const row of rows) {
+          existingAppids.add(row.appid);
+        }
+      }
+
       const uncached = randomAppids.filter((appid) => !existingAppids.has(appid));
-      const candidates = (await filterActiveRejectedAppids(uncached)).slice(0, 50);
+      const candidates = (await filterActiveRejectedAppids(uncached)).slice(0, 100);
 
       if (candidates.length === 0) {
         continue;
