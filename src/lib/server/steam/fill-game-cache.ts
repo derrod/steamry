@@ -5,8 +5,10 @@ import * as schema from '../db/schema';
 import { saveEventLog } from '../event-logs';
 import { getSteamAppids } from '../kv';
 import { fetchGamesInfo } from './fetch-game-info';
+import { filterActiveRejectedAppids, recordRejectedApps } from './rejected-apps';
 
 const MAX_CANDIDATE_BATCH = 50;
+const INITIAL_SAMPLE_SIZE = 70;
 
 export default async function fillGameCache(): Promise<void> {
   try {
@@ -30,9 +32,9 @@ export default async function fillGameCache(): Promise<void> {
 
     const randomAppids: number[] = [];
     const usedAppids = new Set<number>();
-    const candidateFetchSize = Math.min(MAX_CANDIDATE_BATCH, Math.max(amountNeeded * 5, 25));
+    const sampleSize = Math.min(INITIAL_SAMPLE_SIZE, appids.length);
 
-    for (let i = 0; i < candidateFetchSize * 2 && randomAppids.length < candidateFetchSize; i++) {
+    for (let i = 0; i < sampleSize * 2 && randomAppids.length < sampleSize; i++) {
       const appid = appids[Math.floor(Math.random() * appids.length)];
       if (!usedAppids.has(appid)) {
         usedAppids.add(appid);
@@ -51,14 +53,19 @@ export default async function fillGameCache(): Promise<void> {
       .where(inArray(schema.gameCache.appid, randomAppids));
 
     const existingAppids = new Set(existingCacheEntries.map((entry) => entry.appid));
-    const candidates = randomAppids.filter((appid) => !existingAppids.has(appid));
+    const uncachedAppids = randomAppids.filter((appid) => !existingAppids.has(appid));
+    const unrejectedAppids = await filterActiveRejectedAppids(uncachedAppids);
+    const candidates = unrejectedAppids.slice(0, MAX_CANDIDATE_BATCH);
 
-    console.log(`Found ${candidates.length} unique candidates not currently in cache.`);
+    console.log(
+      `Found ${candidates.length} candidates (${uncachedAppids.length - unrejectedAppids.length} skipped via rejected_apps).`,
+    );
     if (candidates.length === 0) {
       return;
     }
 
     const outcomes = await fetchGamesInfo(candidates, { maxGames: amountNeeded });
+    const rejectedRecorded = await recordRejectedApps(outcomes);
     const gamesToInsert: schema.NewGameCache[] = [];
 
     for (const outcome of outcomes.values()) {
@@ -101,9 +108,12 @@ export default async function fillGameCache(): Promise<void> {
 
     await saveEventLog('fill-game-cache-finished', {
       added: gamesToInsert.length,
+      rejectedRecorded,
       totalCount: currentCount + gamesToInsert.length,
     });
-    console.log(`Successfully filled game cache with ${gamesToInsert.length} games.`);
+    console.log(
+      `Successfully filled game cache with ${gamesToInsert.length} games (recorded ${rejectedRecorded} rejected AppIDs).`,
+    );
   } catch (err) {
     console.error('Error filling game cache:', err);
     try {

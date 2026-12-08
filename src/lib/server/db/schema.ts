@@ -1,5 +1,5 @@
 import { relations, sql } from 'drizzle-orm';
-import { sqliteTable, integer, text, primaryKey } from 'drizzle-orm/sqlite-core';
+import { index, integer, primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 import type { ContentDescriptor } from '$lib';
 
 export const games = sqliteTable(
@@ -127,3 +127,19 @@ export const gameCache = sqliteTable('game_cache', {
 
 export type GameCache = typeof gameCache.$inferSelect;
 export type NewGameCache = typeof gameCache.$inferInsert;
+
+export const rejectedApps = sqliteTable(
+  'rejected_apps',
+  {
+    appid: integer('appid').primaryKey(),
+    reason: text('reason').notNull(),
+    expiresAt: integer('expires_at', { mode: 'timestamp' }),
+    createdAt: integer('created_at', { mode: 'timestamp' })
+      .notNull()
+      .default(sql`(unixepoch())`),
+  },
+  (t) => [index('rejected_apps_expires_at_idx').on(t.expiresAt)],
+);
+
+export type RejectedApp = typeof rejectedApps.$inferSelect;
+export type NewRejectedApp = typeof rejectedApps.$inferInsert;

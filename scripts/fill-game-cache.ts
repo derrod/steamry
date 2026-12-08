@@ -3,6 +3,10 @@ import { db, initLocalDb } from '../src/lib/server/db';
 import * as schema from '../src/lib/server/db/schema';
 import { getSteamAppids } from '../src/lib/server/kv';
 import { fetchGamesInfo } from '../src/lib/server/steam/fetch-game-info';
+import {
+  filterActiveRejectedAppids,
+  recordRejectedApps,
+} from '../src/lib/server/steam/rejected-apps';
 
 initLocalDb();
 
@@ -28,10 +32,10 @@ async function fillCacheLocally() {
       const needed = TARGET - currentCount;
       console.log(`Cache needs ${needed} more games.`);
 
-      const candidateCount = Math.min(50, Math.max(needed * 5, 25));
+      const sampleCount = Math.min(70, appids.length);
       const randomAppids: number[] = [];
       const usedAppids = new Set<number>();
-      for (let i = 0; i < candidateCount * 2 && randomAppids.length < candidateCount; i++) {
+      for (let i = 0; i < sampleCount * 2 && randomAppids.length < sampleCount; i++) {
         const appid = appids[Math.floor(Math.random() * appids.length)];
         if (!usedAppids.has(appid)) {
           usedAppids.add(appid);
@@ -49,7 +53,8 @@ async function fillCacheLocally() {
         .where(inArray(schema.gameCache.appid, randomAppids));
 
       const existingAppids = new Set(existingCacheEntries.map((entry) => entry.appid));
-      const candidates = randomAppids.filter((appid) => !existingAppids.has(appid));
+      const uncached = randomAppids.filter((appid) => !existingAppids.has(appid));
+      const candidates = (await filterActiveRejectedAppids(uncached)).slice(0, 50);
 
       if (candidates.length === 0) {
         continue;
@@ -57,6 +62,11 @@ async function fillCacheLocally() {
 
       console.log(`Processing ${candidates.length} candidate apps...`);
       const outcomes = await fetchGamesInfo(candidates, { maxGames: needed });
+      const rejectedRecorded = await recordRejectedApps(outcomes);
+      if (rejectedRecorded > 0) {
+        console.log(`Recorded ${rejectedRecorded} rejected AppIDs.`);
+      }
+
       const gamesToInsert: schema.NewGameCache[] = [];
 
       for (const outcome of outcomes.values()) {

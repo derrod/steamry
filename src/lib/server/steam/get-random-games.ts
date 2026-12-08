@@ -3,8 +3,10 @@ import * as schema from '../db/schema';
 import { saveEventLog } from '../event-logs';
 import { getSteamAppids } from '../kv';
 import { fetchGamesInfo } from './fetch-game-info';
+import { filterActiveRejectedAppids, recordRejectedApps } from './rejected-apps';
 
 const BATCH_SIZE = 50;
+const SAMPLE_SIZE = 70;
 const MAX_BATCH_ATTEMPTS = 15;
 
 export default async function getRandomGames(
@@ -27,22 +29,29 @@ export default async function getRandomGames(
       }
 
       const needed = amount - games.length;
-      const targetBatchSize = Math.min(BATCH_SIZE, Math.max(needed * 5, 25));
-      const candidates: number[] = [];
+      const targetSampleSize = Math.min(SAMPLE_SIZE, appids.length);
+      const sampled: number[] = [];
 
-      for (let i = 0; i < targetBatchSize * 3 && candidates.length < targetBatchSize; i++) {
+      for (let i = 0; i < targetSampleSize * 3 && sampled.length < targetSampleSize; i++) {
         const appid = appids[Math.floor(Math.random() * appids.length)];
         if (!triedAppids.has(appid)) {
           triedAppids.add(appid);
-          candidates.push(appid);
+          sampled.push(appid);
         }
       }
 
-      if (candidates.length === 0) {
+      if (sampled.length === 0) {
         throw new Error('Exhausted available Steam AppIDs');
       }
 
+      const candidates = (await filterActiveRejectedAppids(sampled)).slice(0, BATCH_SIZE);
+      if (candidates.length === 0) {
+        continue;
+      }
+
       const outcomes = await fetchGamesInfo(candidates, { maxGames: needed });
+      await recordRejectedApps(outcomes);
+
       for (const outcome of outcomes.values()) {
         if (outcome.status === 'ok') {
           games.push(outcome.game);

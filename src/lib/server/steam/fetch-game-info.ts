@@ -40,6 +40,14 @@ const REQUEST_HEADERS: Record<string, string> = {
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
 };
 
+const DAY_SECONDS = 60 * 60 * 24;
+const TTL_EMPTY_OR_DELISTED_SECONDS = 120 * DAY_SECONDS;
+const TTL_UNRELEASED_DEFAULT_SECONDS = 60 * DAY_SECONDS;
+const TTL_UNRELEASED_MIN_SECONDS = 30 * DAY_SECONDS;
+const TTL_UNRELEASED_MAX_SECONDS = 180 * DAY_SECONDS;
+const TTL_LOW_REVIEWS_RECENT_SECONDS = 45 * DAY_SECONDS;
+const TTL_LOW_REVIEWS_OLD_SECONDS = 180 * DAY_SECONDS;
+
 export type RejectionReason =
   | 'empty_or_delisted'
   | 'not_a_game'
@@ -49,7 +57,12 @@ export type RejectionReason =
 
 export type FetchGameOutcome =
   | { status: 'ok'; game: schema.NewGameInfoOnly }
-  | { status: 'rejected'; reason: RejectionReason; permanent: boolean };
+  | {
+      status: 'rejected';
+      reason: RejectionReason;
+      permanent: boolean;
+      ttlSeconds: number | null;
+    };
 
 export class SteamApiError extends Error {
   status: number;
@@ -204,6 +217,7 @@ export async function fetchGamesInfo(
           status: 'rejected',
           reason: 'empty_or_delisted',
           permanent: false,
+          ttlSeconds: TTL_EMPTY_OR_DELISTED_SECONDS,
         });
         continue;
       }
@@ -214,6 +228,7 @@ export async function fetchGamesInfo(
           status: 'rejected',
           reason: 'not_a_game',
           permanent: true,
+          ttlSeconds: null,
         });
         continue;
       }
@@ -228,6 +243,7 @@ export async function fetchGamesInfo(
           status: 'rejected',
           reason: 'nsfw',
           permanent: true,
+          ttlSeconds: null,
         });
         continue;
       }
@@ -240,13 +256,27 @@ export async function fetchGamesInfo(
         item.release.steam_release_date > nowUnix
       ) {
         console.error(`App ${appid} is not released`);
+        const futureRelease = item.release?.steam_release_date;
+        const unreleasedTtl =
+          futureRelease && futureRelease > nowUnix
+            ? Math.min(
+                TTL_UNRELEASED_MAX_SECONDS,
+                Math.max(TTL_UNRELEASED_MIN_SECONDS, futureRelease - nowUnix + 14 * DAY_SECONDS),
+              )
+            : TTL_UNRELEASED_DEFAULT_SECONDS;
         results.set(appid, {
           status: 'rejected',
           reason: 'unreleased',
           permanent: false,
+          ttlSeconds: unreleasedTtl,
         });
         continue;
       }
+
+      const isOlderThanYear = nowUnix - item.release.steam_release_date > 365 * DAY_SECONDS;
+      const lowReviewsTtl = isOlderThanYear
+        ? TTL_LOW_REVIEWS_OLD_SECONDS
+        : TTL_LOW_REVIEWS_RECENT_SECONDS;
 
       const sortedTagEntries = item.tags
         ? [...item.tags].sort((a, b) => b.weight - a.weight).map((t) => t.tagid)
@@ -267,6 +297,7 @@ export async function fetchGamesInfo(
           status: 'rejected',
           reason: 'nsfw',
           permanent: true,
+          ttlSeconds: null,
         });
         continue;
       }
@@ -288,6 +319,7 @@ export async function fetchGamesInfo(
             status: 'rejected',
             reason: 'low_reviews',
             permanent: false,
+            ttlSeconds: lowReviewsTtl,
           });
           continue;
         }
@@ -328,11 +360,18 @@ export async function fetchGamesInfo(
       }
 
       if (reviewsSummary.total_negative + reviewsSummary.total_positive < MIN_REVIEWS) {
+        const nowUnix = Math.floor(Date.now() / 1000);
+        const isOlderThanYear =
+          Boolean(item.release?.steam_release_date) &&
+          nowUnix - item.release!.steam_release_date! > 365 * DAY_SECONDS;
         console.error(`App ${appid} has less than ${MIN_REVIEWS} reviews`);
         results.set(appid, {
           status: 'rejected',
           reason: 'low_reviews',
           permanent: false,
+          ttlSeconds: isOlderThanYear
+            ? TTL_LOW_REVIEWS_OLD_SECONDS
+            : TTL_LOW_REVIEWS_RECENT_SECONDS,
         });
         continue;
       }

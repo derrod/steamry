@@ -1,6 +1,7 @@
 import { MAX_ERROR_LENGTH } from '$lib';
 import { saveEventLog } from '../event-logs';
 import { getSteamAppids, saveSteamAppids } from '../kv';
+import { pruneRejectedFromAppids } from './rejected-apps';
 
 const APP_LIST_URL = 'https://api.steampowered.com/IStoreService/GetAppList/v1/';
 const FETCH_CHUNK_SIZE = 20_000;
@@ -62,10 +63,17 @@ export default async function fetchApps(onlyIfEmpty: boolean = false) {
 
     console.log(`Total apps fetched: ${steamApps.length}\n`);
 
-    const appids = steamApps.map((app) => app.appid);
+    const rawAppids = steamApps.map((app) => app.appid);
+    const { filteredAppids: appids, prunedCount } = await pruneRejectedFromAppids(rawAppids);
+    if (prunedCount > 0) {
+      console.log(`Pruned ${prunedCount} known rejected AppIDs from app pool.`);
+    }
     await saveSteamAppids(appids);
 
-    await saveEventLog('fetch-apps-finished', { appsTotal: appids.length });
+    await saveEventLog('fetch-apps-finished', {
+      appsTotal: appids.length,
+      prunedRejected: prunedCount,
+    });
 
     console.log('Done!');
   } catch (err) {
