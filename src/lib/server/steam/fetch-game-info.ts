@@ -46,6 +46,7 @@ export type RejectionReason =
   | 'empty_or_delisted'
   | 'not_a_game'
   | 'nsfw'
+  | 'ai_disclosure'
   | 'unreleased'
   | 'low_reviews';
 
@@ -179,6 +180,7 @@ export async function fetchGamesInfo(
         include_tag_count: 20,
         include_reviews: true,
         include_basic_info: true,
+        include_extra_details: true,
       },
     });
 
@@ -239,6 +241,20 @@ export async function fetchGamesInfo(
         results.set(appid, {
           status: 'rejected',
           reason: 'nsfw',
+          permanent: true,
+          ttlSeconds: null,
+        });
+        continue;
+      }
+
+      if (
+        item.extra_details?.content_survey_ai_notes?.trim() ||
+        item.extra_details?.ai_generation_service?.name
+      ) {
+        console.error(`App ${appid} has an AI disclosure`);
+        results.set(appid, {
+          status: 'rejected',
+          reason: 'ai_disclosure',
           permanent: true,
           ttlSeconds: null,
         });
@@ -619,6 +635,10 @@ type StoreItem = {
   trailers?: {
     highlights?: StoreTrailer[];
     other_trailers?: StoreTrailer[];
+  };
+  extra_details?: {
+    content_survey_ai_notes?: string;
+    ai_generation_service?: { name?: string; url?: string };
   };
 };
 
